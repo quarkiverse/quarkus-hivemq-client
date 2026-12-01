@@ -1,12 +1,10 @@
 package io.quarkiverse.hivemqclient.deployment;
 
-import java.io.Closeable;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.function.Supplier;
 
 import org.eclipse.microprofile.config.Config;
 import org.eclipse.microprofile.config.ConfigProvider;
@@ -15,19 +13,15 @@ import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.utility.DockerImageName;
 
-import io.quarkus.bootstrap.classloading.QuarkusClassLoader;
 import io.quarkus.deployment.Feature;
 import io.quarkus.deployment.IsNormal;
 import io.quarkus.deployment.annotations.BuildStep;
 import io.quarkus.deployment.annotations.BuildSteps;
 import io.quarkus.deployment.builditem.DevServicesResultBuildItem;
-import io.quarkus.deployment.builditem.DevServicesResultBuildItem.RunningDevService;
 import io.quarkus.deployment.builditem.DockerStatusBuildItem;
 import io.quarkus.deployment.builditem.LaunchModeBuildItem;
-import io.quarkus.deployment.console.ConsoleInstalledBuildItem;
-import io.quarkus.deployment.console.StartupLogCompressor;
+import io.quarkus.deployment.builditem.Startable;
 import io.quarkus.deployment.dev.devservices.DevServicesConfig;
-import io.quarkus.deployment.logging.LoggingSetupBuildItem;
 import io.quarkus.devservices.common.ContainerLocator;
 import io.quarkus.runtime.LaunchMode;
 import io.quarkus.runtime.configuration.ConfigUtils;
@@ -48,150 +42,64 @@ public class MqttDevServicesProcessor {
 
     private static final int MQTT_PORT = 1883;
 
+    private static final String HIVEMQ_HOST = "mp.messaging.connector.smallrye-mqtt-hivemq.host";
+    private static final String HIVEMQ_PORT = "mp.messaging.connector.smallrye-mqtt-hivemq.port";
+
     private static final ContainerLocator mqttContainerLocator = new ContainerLocator(DEV_SERVICE_LABEL, MQTT_PORT);
-    static volatile RunningDevService devService;
-    static volatile MqttDevServiceCfg cfg;
-    static volatile boolean first = true;
 
     @BuildStep
     public DevServicesResultBuildItem startMqttDevService(
             DockerStatusBuildItem dockerStatusBuildItem,
             LaunchModeBuildItem launchMode,
-            Optional<ConsoleInstalledBuildItem> consoleInstalledBuildItem,
-            LoggingSetupBuildItem loggingSetupBuildItem,
             DevServicesConfig devServicesConfig) {
 
-        MqttDevServiceCfg configuration = getConfiguration();
-
-        if (devService != null) {
-            boolean shouldShutdownTheBroker = !configuration.equals(cfg);
-            if (!shouldShutdownTheBroker) {
-                return devService.toBuildItem();
-            }
-            shutdownBroker();
-            cfg = null;
-        }
-
-        StartupLogCompressor compressor = new StartupLogCompressor(
-                (launchMode.isTest() ? "(test) " : "") + "MQTT Dev Services Starting:", consoleInstalledBuildItem,
-                loggingSetupBuildItem);
-        try {
-            RunningDevService newDevService = startMqttBroker(dockerStatusBuildItem, configuration, launchMode,
-                    devServicesConfig.timeout());
-            if (newDevService != null) {
-                devService = newDevService;
-
-                if (devService.isOwner()) {
-                    log.info("Dev Services for MQTT started.");
-                }
-            }
-            if (devService == null) {
-                compressor.closeAndDumpCaptured();
-            } else {
-                compressor.close();
-            }
-        } catch (Throwable t) {
-            compressor.closeAndDumpCaptured();
-            throw new RuntimeException(t);
-        }
-
-        if (devService == null) {
+        MqttDevServiceCfg config = getConfiguration();
+        if (devServiceDisabled(dockerStatusBuildItem, config)) {
             return null;
         }
 
-        // Configure the watch dog
-        if (first) {
-            first = false;
-            Runnable closeTask = () -> {
-                if (devService != null) {
-                    shutdownBroker();
-
-                    log.info("Dev Services for MQTT shut down.");
-                }
-                first = true;
-                devService = null;
-                cfg = null;
-            };
-            QuarkusClassLoader cl = (QuarkusClassLoader) Thread.currentThread().getContextClassLoader();
-            ((QuarkusClassLoader) cl.parent()).addCloseTask(closeTask);
-        }
-        cfg = configuration;
-        return devService.toBuildItem();
+        return mqttContainerLocator
+                .locateContainer(config.serviceName, config.shared, launchMode.getLaunchMode())
+                .map(containerAddress -> DevServicesResultBuildItem.discovered()
+                        .feature(Feature.MESSAGING_MQTT)
+                        .containerId(containerAddress.getId())
+                        .config(Map.of(
+                                HIVEMQ_HOST, containerAddress.getHost(),
+                                HIVEMQ_PORT, String.valueOf(containerAddress.getPort())))
+                        .build())
+                .orElseGet(() -> DevServicesResultBuildItem.owned()
+                        .feature(Feature.MESSAGING_MQTT)
+                        .serviceConfig(config)
+                        .startable(() -> new ConfiguredMqttContainer(
+                                DockerImageName.parse(config.imageName).asCompatibleSubstituteFor("mqtt"),
+                                config.fixedExposedPort,
+                                launchMode.getLaunchMode() == LaunchMode.DEVELOPMENT ? config.serviceName : null,
+                                devServicesConfig.timeout())
+                                .withEnv(config.containerEnv))
+                        .postStartHook(container -> log.info("Dev Services for MQTT started."))
+                        .configProvider(container -> Map.of(
+                                HIVEMQ_HOST, container.getHost(),
+                                HIVEMQ_PORT, String.valueOf(container.getPort())))
+                        .build());
     }
 
-    private void shutdownBroker() {
-        if (devService != null) {
-            try {
-                devService.close();
-            } catch (Throwable e) {
-                log.error("Failed to stop the MQTT broker", e);
-            } finally {
-                devService = null;
-            }
-        }
-    }
-
-    private RunningDevService startMqttBroker(DockerStatusBuildItem dockerStatusBuildItem,
-            MqttDevServiceCfg config, LaunchModeBuildItem launchMode,
-            Optional<Duration> timeout) {
+    private boolean devServiceDisabled(DockerStatusBuildItem dockerStatusBuildItem, MqttDevServiceCfg config) {
         if (!config.devServicesEnabled) {
-            // explicitly disabled
             log.debug("Not starting Dev Services for MQTT, as it has been disabled in the config.");
-            return null;
+            return true;
         }
 
-        // Verify that we have MQTT channels without host and port
         if (!hasMqttChannelWithoutHostAndPort()) {
             log.debug("Not starting Dev Services for MQTT, all the channels are configured.");
-            return null;
+            return true;
         }
 
         if (!dockerStatusBuildItem.isContainerRuntimeAvailable()) {
             log.warn("Docker isn't working, please configure the MQTT broker location.");
-            return null;
+            return true;
         }
 
-        ConfiguredMqttContainer container = new ConfiguredMqttContainer(
-                DockerImageName.parse(config.imageName).asCompatibleSubstituteFor("mqtt"),
-                config.fixedExposedPort,
-                launchMode.getLaunchMode() == LaunchMode.DEVELOPMENT ? config.serviceName : null);
-
-        final Supplier<RunningDevService> defaultMqttBrokerSupplier = () -> {
-
-            // Starting the broker
-            timeout.ifPresent(container::withStartupTimeout);
-            container.withEnv(config.containerEnv);
-            container.start();
-            return getRunningDevService(
-                    container.getContainerId(),
-                    container::close,
-                    container.getHost(),
-                    container.getPort());
-        };
-
-        return mqttContainerLocator
-                .locateContainer(
-                        config.serviceName,
-                        config.shared,
-                        launchMode.getLaunchMode())
-                .map(containerAddress -> getRunningDevService(
-                        containerAddress.getId(),
-                        null,
-                        containerAddress.getHost(),
-                        containerAddress.getPort()))
-                .orElseGet(defaultMqttBrokerSupplier);
-    }
-
-    private RunningDevService getRunningDevService(
-            String containerId,
-            Closeable closeable,
-            String host,
-            int port) {
-        Map<String, String> configMap = new HashMap<>();
-        configMap.put("mp.messaging.connector.smallrye-mqtt-hivemq.host", host);
-        configMap.put("mp.messaging.connector.smallrye-mqtt-hivemq.port", String.valueOf(port));
-        return new RunningDevService(Feature.MESSAGING_MQTT.getName(),
-                containerId, closeable, configMap);
+        return false;
     }
 
     private boolean hasMqttChannelWithoutHostAndPort() {
@@ -275,14 +183,16 @@ public class MqttDevServicesProcessor {
     /**
      * Container configuring and starting the HiveMQ broker.
      */
-    private static final class ConfiguredMqttContainer extends GenericContainer<ConfiguredMqttContainer> {
+    private static final class ConfiguredMqttContainer extends GenericContainer<ConfiguredMqttContainer>
+            implements Startable {
 
         private final int port;
 
         private ConfiguredMqttContainer(
                 DockerImageName dockerImageName,
                 int fixedExposedPort,
-                String serviceName) {
+                String serviceName,
+                Optional<Duration> timeout) {
             super(dockerImageName);
             this.port = fixedExposedPort;
             withExposedPorts(MQTT_PORT);
@@ -290,6 +200,7 @@ public class MqttDevServicesProcessor {
             if (serviceName != null) { // Only adds the label in dev mode.
                 withLabel(DEV_SERVICE_LABEL, serviceName);
             }
+            timeout.ifPresent(this::withStartupTimeout);
         }
 
         @Override
@@ -298,6 +209,16 @@ public class MqttDevServicesProcessor {
             if (port > 0) {
                 addFixedExposedPort(port, MQTT_PORT);
             }
+        }
+
+        @Override
+        public String getConnectionInfo() {
+            return getHost() + ":" + getPort();
+        }
+
+        @Override
+        public void close() {
+            super.close();
         }
 
         public int getPort() {
