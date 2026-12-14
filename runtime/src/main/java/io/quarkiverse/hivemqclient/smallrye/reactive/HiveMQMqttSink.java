@@ -20,11 +20,11 @@ import io.reactivex.Flowable;
 import io.smallrye.mutiny.Uni;
 import io.smallrye.reactive.messaging.mqtt.SendingMqttMessageMetadata;
 import io.smallrye.reactive.messaging.providers.helpers.MultiUtils;
+import io.vertx.core.buffer.Buffer;
 import io.vertx.core.json.Json;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.mutiny.core.Vertx;
-import io.vertx.mutiny.core.buffer.Buffer;
 
 import mutiny.zero.flow.adapters.AdaptersToFlow;
 
@@ -92,25 +92,22 @@ public class HiveMQMqttSink {
 
     private Buffer toBuffer(Object payload) {
         if (payload instanceof JsonObject) {
-            return new Buffer(((JsonObject) payload).toBuffer());
+            return ((JsonObject) payload).toBuffer();
         }
         if (payload instanceof JsonArray) {
-            return new Buffer(((JsonArray) payload).toBuffer());
+            return ((JsonArray) payload).toBuffer();
         }
         if (payload instanceof String || payload.getClass().isPrimitive()) {
-            return new Buffer(io.vertx.core.buffer.Buffer.buffer(payload.toString()));
+            return Buffer.buffer(payload.toString());
         }
         if (payload instanceof byte[]) {
-            return new Buffer(io.vertx.core.buffer.Buffer.buffer((byte[]) payload));
+            return Buffer.buffer((byte[]) payload);
         }
         if (payload instanceof Buffer) {
             return (Buffer) payload;
         }
-        if (payload instanceof io.vertx.core.buffer.Buffer) {
-            return new Buffer((io.vertx.core.buffer.Buffer) payload);
-        }
         // Convert to Json
-        return new Buffer(Json.encodeToBuffer(payload));
+        return Json.encodeToBuffer(payload);
     }
 
     public Flow.Subscriber<? extends Message<?>> getSink() {
